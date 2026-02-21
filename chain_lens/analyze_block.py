@@ -1,16 +1,14 @@
-# chain_lens/analyze_block.py
 import os
 import sys
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
-# Reuse existing tx-mode code (must exist in chain_lens/analyze_tx.py)
-from .analyze_tx import (  # type: ignore
+from .analyze_tx import (
     error,
     hash256,
     rev_hex,
     Cursor,
-    read_varint,  # Bitcoin CompactSize
+    read_varint,
     disassemble_script,
     classify_spk,
     classify_input_spend,
@@ -29,7 +27,6 @@ from .analyze_tx import (  # type: ignore
 def read_core_varint(cur: Cursor) -> int:
     """
     Bitcoin Core VARINT (CVarInt): base-128 with continuation.
-    This is NOT the same as Bitcoin CompactSize.
     """
     n = 0
     while True:
@@ -60,7 +57,6 @@ def load_xor_key(xor_path: str) -> bytes:
 
 
 def xor_decode(data: bytes, key: bytes) -> bytes:
-    # XOR key repeats. If key is empty or all zeros, no-op.
     if not key or all(b == 0 for b in key):
         return data
     out = bytearray(len(data))
@@ -98,9 +94,6 @@ def parse_core_records(file_bytes: bytes) -> List[bytes]:
 def parse_core_records_resync(file_bytes: bytes, magic: bytes) -> List[bytes]:
     """
     Parse [magic][size][payload] records, but if stream is not aligned
-    (e.g., padding bytes between records), scan forward until next 'magic'.
-
-    This is safer than assuming a fixed gap length.
     """
     data = file_bytes
     n = len(data)
@@ -281,7 +274,6 @@ def decompress_script(cur: Cursor) -> bytes:
     n_size = read_core_varint(cur)
     end = cur.i
     used = cur.data[start:end].hex()
-    # print(f"[script-varint] off={start} peek10={peek} used={used} n_size={n_size}", file=sys.stderr)
 
     if n_size == 0:
         h160 = cur.take(20)
@@ -322,14 +314,13 @@ def decompress_script(cur: Cursor) -> bytes:
 
 
 def parse_coin_from_undo(cur: Cursor) -> Dict[str, Any]:
-    code_off = cur.i
     code = read_core_varint(cur)
     val_off = cur.i
-    comp_value = read_core_varint(cur)
-    # print(f"[coin] code_off={code_off} code={code} val_off={val_off} comp_value={comp_value} script_off={cur.i}", file=sys.stderr)
+    _ = read_core_varint(cur)
     comp_value = read_core_varint(cur)
     value_sats = decompress_amount(comp_value)
     spk = decompress_script(cur)
+
     return {
         "value_sats": int(value_sats),
         "script_pubkey": spk,
@@ -647,9 +638,8 @@ def find_matching_undo_index(
             return j
         except Exception as e:
             last_err = (j, str(e))
-    # print("[match-debug] best candidate failed:", last_err, file=sys.stderr)
 
-    # Fallback: if quick count pass missed due to corruption, try all remaining (still small)
+    # Fallback: if quick count pass missed due to corruption, try all remaining
     for j in list(unused_indices):
         try:
             parse_block_undo(rev_payloads[j], txs)
@@ -657,22 +647,6 @@ def find_matching_undo_index(
         except Exception:
             continue
     
-    expected = max(0, len(txs) - 1)
-
-    good_cnt = 0
-    sample_vals = []
-    for j in list(unused_indices)[:20]:
-        try:
-            v = quick_undo_txundo_count(rev_payloads[j])
-            sample_vals.append((j, v))
-            if v == expected:
-                good_cnt += 1
-        except Exception:
-            sample_vals.append((j, None))
-
-    # print(f"[match-debug] expected txundo={expected} candidates_with_same_count={good_cnt}", file=sys.stderr)
-    # print(f"[match-debug] first20 txundo_cnt values: {sample_vals}", file=sys.stderr)
-
     raise ValueError("No matching undo record found for this block")
 
 
@@ -797,13 +771,7 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> Dict[str
 
     blk_records = parse_core_records(blk_raw)
 
-    # rev files may have padding; resync by magic
     rev_records = parse_core_records_resync(rev_raw, magic)
-    # print("blk_records:", len(blk_records), file=sys.stderr)
-    # print("rev_records:", len(rev_records), file=sys.stderr)
-
-    # for k in range(min(5, len(rev_records))):
-    #     print("rev_record", k, "size", len(rev_records[k]), file=sys.stderr)
 
     if not blk_records or not rev_records:
         return error("MISSING_RECORDS", "No block/undo records found")
