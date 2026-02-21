@@ -840,9 +840,6 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> Dict[str
         out_path = os.path.join("out", f"{block_hash}.json")
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(report, f, ensure_ascii=False)
-        
-        if i == 0:
-            break
 
     return {"ok": True}
 
