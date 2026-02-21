@@ -482,17 +482,17 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
             "script_pubkey": spk
         })
 
-    witness_bytes = 0
+    witness_stack_bytes = 0
     if segwit:
         for inp in vin:
             item_cnt, item_cnt_sz = read_varint(cur)
-            witness_bytes += item_cnt_sz
+            witness_stack_bytes += item_cnt_sz
             items = []
             for _ in range(item_cnt):
                 ln, ln_sz = read_varint(cur)
-                witness_bytes += ln_sz
+                witness_stack_bytes += ln_sz
                 item = cur.take(ln)
-                witness_bytes += ln
+                witness_stack_bytes += ln
                 items.append(item.hex())
             inp["witness"] = items
 
@@ -512,16 +512,21 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
     # size/weight/vbytes
     total_bytes = len(raw)
 
+    # stripped serialization is already computed above
+    stripped_size = len(stripped)
+
     if not segwit:
+        witness_bytes = 0
         weight = total_bytes * 4
         vbytes = total_bytes
         non_witness_bytes_savings = total_bytes
     else:
-        # Base size includes marker+flag (00 01) plus all non-witness data
-        base_size = total_bytes - witness_bytes
-        weight = base_size * 4 + witness_bytes
-        vbytes = (weight + 3) // 4  # ceil(weight/4)
-        non_witness_bytes_savings = base_size
+        # BIP141 definitions:
+        # witness_bytes = total_size - stripped_size  (includes marker+flag!)
+        witness_bytes = total_bytes - stripped_size
+        weight = stripped_size * 4 + witness_bytes
+        vbytes = (weight + 3) // 4
+        non_witness_bytes_savings = stripped_size
 
     return {
         "version": version,
