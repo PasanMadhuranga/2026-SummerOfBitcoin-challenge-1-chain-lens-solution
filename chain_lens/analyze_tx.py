@@ -369,9 +369,6 @@ def classify_spk(script: bytes) -> Tuple[str, Optional[str], Dict[str, Any]]:
         payload_hex = extract_op_return_payload_hex(script)
         extra["op_return_data_hex"] = payload_hex
         extra["op_return_data_utf8"] = try_utf8(bytes.fromhex(payload_hex)) if payload_hex != "" else ""
-        if extra["op_return_data_utf8"] == "":
-            # empty payload should be empty string, not null
-            extra["op_return_data_utf8"] = ""
         proto = "unknown"
         if payload_hex.startswith("6f6d6e69"):
             proto = "omni"
@@ -457,7 +454,6 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
 
     vin_cnt, _ = read_varint(cur)
     vin = []
-    inputs_for_stripped = []
 
     for _ in range(vin_cnt):
         prev_txid_le = cur.take(32)
@@ -489,9 +485,9 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
     witness_bytes = 0
     if segwit:
         for inp in vin:
-            item_cnt, _ = read_varint(cur)
+            item_cnt, item_cnt_sz = read_varint(cur)
+            witness_bytes += item_cnt_sz
             items = []
-            witness_bytes += len(encode_varint(item_cnt))
             for _ in range(item_cnt):
                 ln, ln_sz = read_varint(cur)
                 witness_bytes += ln_sz
@@ -515,15 +511,17 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
 
     # size/weight/vbytes
     total_bytes = len(raw)
-    non_witness_bytes = len(stripped)
-    # non_witness_bytes above excludes marker+flag (by definition of stripped)
-    # For segwit_savings, we define non_witness_bytes_savings as total - witness_bytes
-    non_witness_bytes_savings = total_bytes - witness_bytes
+
     if not segwit:
         weight = total_bytes * 4
+        vbytes = total_bytes
+        non_witness_bytes_savings = total_bytes
     else:
-        weight = non_witness_bytes * 4 + witness_bytes
-    vbytes = (weight + 3) // 4
+        # Base size includes marker+flag (00 01) plus all non-witness data
+        base_size = total_bytes - witness_bytes
+        weight = base_size * 4 + witness_bytes
+        vbytes = (weight + 3) // 4  # ceil(weight/4)
+        non_witness_bytes_savings = base_size
 
     return {
         "version": version,
@@ -537,7 +535,6 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
         "weight": weight,
         "vbytes": vbytes,
         "witness_bytes": witness_bytes,
-        "non_witness_bytes_stripped": non_witness_bytes,
         "non_witness_bytes_savings": non_witness_bytes_savings,
         "total_bytes": total_bytes,
         "raw": raw,
@@ -702,16 +699,15 @@ def extract_last_push(script: bytes) -> Optional[bytes]:
             continue
     return last
 
-def compute_segwit_savings(segwit: bool, witness_bytes: int, non_witness_bytes_savings: int, total_bytes: int) -> Optional[Dict[str, Any]]:
+def compute_segwit_savings(segwit: bool, witness_bytes: int, base_size: int, total_bytes: int) -> Optional[Dict[str, Any]]:
     if not segwit:
         return None
-    weight_actual = non_witness_bytes_savings * 4 + witness_bytes
+    weight_actual = base_size * 4 + witness_bytes
     weight_if_legacy = total_bytes * 4
-    savings = weight_if_legacy - weight_actual
-    pct = (savings / weight_if_legacy * 100.0) if weight_if_legacy > 0 else 0.0
+    pct = ((weight_if_legacy - weight_actual) / weight_if_legacy * 100.0) if weight_if_legacy > 0 else 0.0
     return {
         "witness_bytes": witness_bytes,
-        "non_witness_bytes": non_witness_bytes_savings,
+        "non_witness_bytes": base_size,
         "total_bytes": total_bytes,
         "weight_actual": weight_actual,
         "weight_if_legacy": weight_if_legacy,
