@@ -448,7 +448,7 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
     if cur.remaining() >= 2:
         peek1 = cur.data[cur.i]
         peek2 = cur.data[cur.i + 1]
-        if peek1 == 0x00 and peek2 == 0x01:
+        if peek1 == 0x00 and peek2 >= 0x01:
             segwit = True
             marker_flag_bytes = cur.take(2)
 
@@ -509,7 +509,6 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
     if segwit:
         wtxid = rev_hex(hash256(raw))
 
-    # size/weight/vbytes
     total_bytes = len(raw)
 
     # stripped serialization is already computed above
@@ -521,8 +520,6 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
         vbytes = total_bytes
         non_witness_bytes_savings = total_bytes
     else:
-        # BIP141 definitions:
-        # witness_bytes = total_size - stripped_size  (includes marker+flag!)
         witness_bytes = total_bytes - stripped_size
         weight = stripped_size * 4 + witness_bytes
         vbytes = (weight + 3) // 4
