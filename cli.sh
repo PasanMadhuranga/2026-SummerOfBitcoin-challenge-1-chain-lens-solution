@@ -85,14 +85,23 @@ fi
 mkdir -p out
 
 # TODO: Implement transaction parsing
-#   1. Read fixture JSON (network, raw_tx, prevouts)
-#   2. Parse raw_tx hex (version, inputs, outputs, witness, locktime)
-#   3. Match prevouts to inputs by (txid, vout)
-#   4. Compute txid, wtxid, fees, weight, vbytes
-#   5. Classify input/output scripts, derive addresses
-#   6. Detect RBF, timelocks, warnings
-#   7. Build and output JSON report
-#   8. Write to out/<txid>.json and print to stdout
+# Run analyzer (transaction mode)
+TMP_JSON="out/_stdout.json"
+
+python3 -m chain_lens.analyze_tx "$FIXTURE" > "$TMP_JSON" || {
+  cat "$TMP_JSON" 2>/dev/null || true
+  exit 1
+}
+
+TXID=$(python3 -c "import json; d=json.load(open('$TMP_JSON','r',encoding='utf-8')); print(d.get('txid',''))")
+if [[ -z "$TXID" ]]; then
+  cat "$TMP_JSON"
+  exit 1
+fi
+
+mv "$TMP_JSON" "out/${TXID}.json"
+cat "out/${TXID}.json"
+exit 0
 
 error_json "NOT_IMPLEMENTED" "Transaction parsing is not yet implemented"
 echo "Error: Transaction parsing is not yet implemented" >&2
