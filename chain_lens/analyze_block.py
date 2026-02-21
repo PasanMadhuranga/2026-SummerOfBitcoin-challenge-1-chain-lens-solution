@@ -1,17 +1,22 @@
 import sys
 import json
-import hashlib
 from typing import List, Dict, Any, Optional, Tuple
 
 # Reuse utilities from analyze_tx
 from chain_lens.analyze_tx import (
     Cursor,
-    read_varint as read_compactsize,   # Bitcoin CompactSize
+    read_varint as read_compactsize,  # CompactSize
     hash256,
     rev_hex,
     parse_tx,
-    analyze_fixture,                   # reuse tx analysis by building fixture dict
+    analyze_fixture,
     error,
+    disassemble_script,
+    classify_spk,
+    is_rbf,
+    locktime_type_value,
+    relative_timelock,
+    compute_segwit_savings,
 )
 
 ###############################################################################
@@ -23,9 +28,7 @@ def read_bytes(path: str) -> bytes:
         return f.read()
 
 def xor_decode(data: bytes, key: bytes) -> bytes:
-    if len(key) == 0:
-        return data
-    if all(b == 0 for b in key):
+    if not key or all(b == 0 for b in key):
         return data
     out = bytearray(len(data))
     k = len(key)
@@ -34,12 +37,10 @@ def xor_decode(data: bytes, key: bytes) -> bytes:
     return bytes(out)
 
 def load_xor_key(path: str) -> bytes:
-    key = read_bytes(path)
-    return key
+    return read_bytes(path)
 
 ###############################################################################
-# Bitcoin Core "VARINT" used in undo compression (NOT CompactSize)
-# This is the base-128 varint used by CVarInt in serialize.h
+# Bitcoin Core base-128 varint used in undo compression (NOT CompactSize)
 ###############################################################################
 
 def read_varint_b128(cur: Cursor) -> int:
@@ -55,7 +56,6 @@ def read_varint_b128(cur: Cursor) -> int:
 
 ###############################################################################
 # Amount compression (TxOutCompression)
-# Source: Bitcoin Core compress_amount / decompress_amount
 ###############################################################################
 
 def decompress_amount(x: int) -> int:
@@ -77,71 +77,48 @@ def decompress_amount(x: int) -> int:
 
 ###############################################################################
 # Script compression (TxOutCompression)
-#
-# nSize meanings:
-# 0: P2PKH (20-byte h160)
-# 1: P2SH  (20-byte h160)
-# 2/3: P2PK (33-byte pubkey) stored directly (compressed form)
-# 4/5: P2PK with uncompressed pubkey reconstructed from x + parity
-# >=6: raw script, length = nSize - 6
 ###############################################################################
+
+def recover_y_from_x(x32: bytes, is_odd: bool) -> bytes:
+    p = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+    x = int.from_bytes(x32, "big")
+    y2 = (pow(x, 3, p) + 7) % p
+    y = pow(y2, (p + 1) // 4, p)  # p % 4 == 3 for secp256k1
+    if (y & 1) != (1 if is_odd else 0):
+        y = p - y
+    return y.to_bytes(32, "big")
 
 def read_compressed_script(cur: Cursor) -> bytes:
     n_size = read_varint_b128(cur)
 
     if n_size == 0:
         h160 = cur.take(20)
-        return b"\x76\xa9\x14" + h160 + b"\x88\xac"
+        return b"\x76\xa9\x14" + h160 + b"\x88\xac"  # P2PKH
 
     if n_size == 1:
         h160 = cur.take(20)
-        return b"\xa9\x14" + h160 + b"\x87"
+        return b"\xa9\x14" + h160 + b"\x87"          # P2SH
 
     if n_size in (2, 3):
         pub = cur.take(33)
-        return bytes([0x21]) + pub + b"\xac"
+        return bytes([0x21]) + pub + b"\xac"          # P2PK (compressed pubkey)
 
     if n_size in (4, 5):
-        # Reconstruct uncompressed pubkey:
-        # first byte 0x04, then x(32), then y(32)
         x = cur.take(32)
         y = recover_y_from_x(x, is_odd=(n_size == 5))
         pub = b"\x04" + x + y
-        return bytes([0x41]) + pub + b"\xac"
+        return bytes([0x41]) + pub + b"\xac"          # P2PK (uncompressed pubkey)
 
-    # raw
     raw_len = n_size - 6
     return cur.take(raw_len)
 
-def recover_y_from_x(x32: bytes, is_odd: bool) -> bytes:
-    # secp256k1: y^2 = x^3 + 7 mod p
-    # We only need this because Core uses nSize 4/5 compression.
-    # Implementing modular sqrt via pow for p % 4 == 3.
-    p = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
-    x = int.from_bytes(x32, "big")
-    y2 = (pow(x, 3, p) + 7) % p
-    y = pow(y2, (p + 1) // 4, p)  # valid since p % 4 == 3
-    if (y & 1) != (1 if is_odd else 0):
-        y = p - y
-    return y.to_bytes(32, "big")
-
 ###############################################################################
 # Undo record parsing
-#
-# Undo file structure mirrors blocks in blk file:
-# For each block: CBlockUndo
-# - vector<CTxUndo> vtxundo (for all tx except coinbase)
-# Each CTxUndo:
-# - vector<CTxInUndo> vprevout (one per input)
-# Each CTxInUndo contains:
-# - CTxOut txout (compressed amount + compressed script)
-# - VARINT nHeightAndCoinbase = height*2 + coinbaseFlag
 ###############################################################################
 
 def read_txout_undo(cur: Cursor) -> Dict[str, Any]:
     n_value_comp = read_varint_b128(cur)
     value_sats = decompress_amount(n_value_comp)
-
     script = read_compressed_script(cur)
     return {
         "value_sats": value_sats,
@@ -152,38 +129,27 @@ def read_txout_undo(cur: Cursor) -> Dict[str, Any]:
 def read_ctxin_undo(cur: Cursor) -> Dict[str, Any]:
     txout = read_txout_undo(cur)
     n_code = read_varint_b128(cur)
-    height = n_code >> 1
-    coinbase = (n_code & 1) == 1
-    txout["height"] = height
-    txout["coinbase"] = coinbase
+    txout["height"] = n_code >> 1
+    txout["coinbase"] = (n_code & 1) == 1
     return txout
 
 def parse_block_undo(cur: Cursor, txs: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
-    """
-    returns undo data aligned to txs excluding coinbase:
-    [
-      [undo_for_input0, undo_for_input1, ...],  # for tx index 1
-      [ ... ],                                  # for tx index 2
-      ...
-    ]
-    """
-    if len(txs) == 0:
+    if not txs:
         raise ValueError("Block has no transactions")
 
-    tx_undo_count, _ = read_compactsize(cur)  # number of CTxUndo entries
-    expected = max(0, len(txs) - 1)          # all non-coinbase txs
+    tx_undo_count, _ = read_compactsize(cur)
+    expected = max(0, len(txs) - 1)
     if tx_undo_count != expected:
         raise ValueError(f"Undo tx count mismatch: got {tx_undo_count}, expected {expected}")
 
     all_undo: List[List[Dict[str, Any]]] = []
     for txi in range(1, len(txs)):
         vin = txs[txi]["vin"]
-        in_cnt = len(vin)
         prevouts_cnt, _ = read_compactsize(cur)
-        if prevouts_cnt != in_cnt:
-            raise ValueError(f"Undo input count mismatch in tx {txi}: got {prevouts_cnt}, expected {in_cnt}")
+        if prevouts_cnt != len(vin):
+            raise ValueError(f"Undo input count mismatch in tx {txi}: got {prevouts_cnt}, expected {len(vin)}")
 
-        per_input = []
+        per_input: List[Dict[str, Any]] = []
         for _ in range(prevouts_cnt):
             per_input.append(read_ctxin_undo(cur))
         all_undo.append(per_input)
@@ -191,95 +157,30 @@ def parse_block_undo(cur: Cursor, txs: List[Dict[str, Any]]) -> List[List[Dict[s
     return all_undo
 
 ###############################################################################
-# Block parsing from blk*.dat
+# Block parsing from blk*.dat payload
 ###############################################################################
 
-def parse_block_from_bytes(block_bytes: bytes) -> Dict[str, Any]:
-    """
-    Parse header + txs from a single block payload (no magic/size).
-    Returns:
-      {
-        header_fields..., header_raw_80,
-        txs_raw_bytes: [bytes...],
-        txs_parsed: [parse_tx(...)...]
-      }
-    """
-    cur = Cursor(block_bytes)
-
-    header_raw = cur.take(80)
-    hcur = Cursor(header_raw)
-    version = hcur.u32le()
-    prev_block = hcur.take(32)
-    merkle_root = hcur.take(32)
-    timestamp = hcur.u32le()
-    bits = hcur.take(4)
-    nonce = hcur.u32le()
-
-    tx_count, _ = read_compactsize(cur)
-    txs_raw: List[bytes] = []
-    txs_parsed: List[Dict[str, Any]] = []
-
-    for _ in range(tx_count):
-        start = cur.i
-        # Parse tx using existing tx parser, but we need raw bytes slice.
-        # parse_tx needs the exact tx bytes, so we must find tx length.
-        # Easiest: parse by running a temporary cursor starting at this position.
-        tmp = Cursor(cur.data[cur.i:])
-        _ = parse_tx(tmp.data)  # this won't work because parse_tx expects exact tx bytes only
-
-        # So instead, we do a local "slice tx" parser:
-        tx_raw = read_one_tx_bytes(cur)
-        txs_raw.append(tx_raw)
-        txs_parsed.append(parse_tx(tx_raw))
-
-    if cur.remaining() != 0:
-        # extra bytes in a block payload indicates corruption
-        raise ValueError("Trailing bytes after block")
-
-    block_hash = rev_hex(hash256(header_raw))
-    return {
-        "header_raw": header_raw,
-        "version": version,
-        "prev_block_hash": rev_hex(prev_block),
-        "merkle_root": rev_hex(merkle_root),
-        "merkle_root_bytes": merkle_root,
-        "timestamp": timestamp,
-        "bits": bits.hex(),
-        "nonce": nonce,
-        "block_hash": block_hash,
-        "tx_count": tx_count,
-        "txs_raw": txs_raw,
-        "txs_parsed": txs_parsed,
-    }
-
 def read_one_tx_bytes(cur: Cursor) -> bytes:
-    """
-    Reads a single transaction from cur and returns its exact raw bytes slice.
-    We re-implement a minimal length-aware tx reader:
-    - parse fields and witness using the cursor, but capture exact bytes span.
-    """
     start = cur.i
 
-    # version
-    _ = cur.take(4)
+    _ = cur.take(4)  # version
 
-    # segwit marker/flag check
     segwit = False
     if cur.remaining() >= 2 and cur.data[cur.i] == 0x00 and cur.data[cur.i + 1] == 0x01:
         segwit = True
-        _ = cur.take(2)
+        _ = cur.take(2)  # marker+flag
 
     vin_cnt, _ = read_compactsize(cur)
     for _ in range(vin_cnt):
-        _ = cur.take(32)  # prev txid
-        _ = cur.take(4)   # vout
+        _ = cur.take(32)
+        _ = cur.take(4)
         slen, _ = read_compactsize(cur)
         _ = cur.take(slen)
-        _ = cur.take(4)   # sequence
+        _ = cur.take(4)
 
     vout_cnt, _ = read_compactsize(cur)
     for _ in range(vout_cnt):
-        _ = cur.take(8)   # value
+        _ = cur.take(8)
         spk_len, _ = read_compactsize(cur)
         _ = cur.take(spk_len)
 
@@ -295,13 +196,48 @@ def read_one_tx_bytes(cur: Cursor) -> bytes:
     end = cur.i
     return cur.data[start:end]
 
+def parse_block_from_bytes(block_bytes: bytes) -> Dict[str, Any]:
+    cur = Cursor(block_bytes)
+
+    header_raw = cur.take(80)
+    hcur = Cursor(header_raw)
+    version = hcur.u32le()
+    prev_block = hcur.take(32)
+    merkle_root = hcur.take(32)
+    timestamp = hcur.u32le()
+    bits = hcur.take(4)
+    nonce = hcur.u32le()
+
+    tx_count, _ = read_compactsize(cur)
+    txs_parsed: List[Dict[str, Any]] = []
+
+    for _ in range(tx_count):
+        tx_raw = read_one_tx_bytes(cur)
+        txs_parsed.append(parse_tx(tx_raw))
+
+    if cur.remaining() != 0:
+        raise ValueError("Trailing bytes after block")
+
+    block_hash = rev_hex(hash256(header_raw))
+    return {
+        "version": version,
+        "prev_block_hash": rev_hex(prev_block),
+        "merkle_root": rev_hex(merkle_root),
+        "merkle_root_bytes": merkle_root,  # internal byte order as stored in header
+        "timestamp": timestamp,
+        "bits": bits.hex(),
+        "nonce": nonce,
+        "block_hash": block_hash,
+        "tx_count": tx_count,
+        "txs_parsed": txs_parsed,
+    }
+
 ###############################################################################
 # Merkle root
 ###############################################################################
 
 def merkle_root_from_txids(txids_hex: List[str]) -> bytes:
-    # txids_hex are display hex (big-endian). Convert to internal little-endian bytes.
-    hashes = [bytes.fromhex(h)[::-1] for h in txids_hex]
+    hashes = [bytes.fromhex(h)[::-1] for h in txids_hex]  # display -> internal
     if not hashes:
         return b"\x00" * 32
     while len(hashes) > 1:
@@ -309,7 +245,7 @@ def merkle_root_from_txids(txids_hex: List[str]) -> bytes:
             hashes.append(hashes[-1])
         nxt = []
         for i in range(0, len(hashes), 2):
-            nxt.append(hash256(hashes[i] + hashes[i+1]))
+            nxt.append(hash256(hashes[i] + hashes[i + 1]))
         hashes = nxt
     return hashes[0]
 
@@ -318,7 +254,7 @@ def merkle_root_from_txids(txids_hex: List[str]) -> bytes:
 ###############################################################################
 
 def decode_bip34_height(script_sig: bytes) -> Optional[int]:
-    if len(script_sig) == 0:
+    if not script_sig:
         return None
     op = script_sig[0]
     i = 1
@@ -334,8 +270,106 @@ def decode_bip34_height(script_sig: bytes) -> Optional[int]:
         return None
     if i + ln > len(script_sig):
         return None
-    b = script_sig[i:i+ln]
-    return int.from_bytes(b, "little", signed=False)
+    return int.from_bytes(script_sig[i:i + ln], "little", signed=False)
+
+###############################################################################
+# Coinbase tx report (full patch)
+###############################################################################
+
+def build_coinbase_tx_report(t: Dict[str, Any]) -> Dict[str, Any]:
+    total_out = sum(o["value_sats"] for o in t["vout"])
+
+    vout_out: List[Dict[str, Any]] = []
+    unknown_output = False
+    dust = False
+
+    for o in t["vout"]:
+        spk: bytes = o["script_pubkey"]
+        stype, addr, extra = classify_spk(spk)
+        if stype == "unknown":
+            unknown_output = True
+        if stype != "op_return" and o["value_sats"] < 546:
+            dust = True
+
+        entry: Dict[str, Any] = {
+            "n": o["n"],
+            "value_sats": o["value_sats"],
+            "script_pubkey_hex": spk.hex(),
+            "script_asm": disassemble_script(spk),
+            "script_type": stype,
+            "address": addr,
+        }
+        entry.update(extra)
+        vout_out.append(entry)
+
+    vin_out: List[Dict[str, Any]] = []
+    for inp in t["vin"]:
+        ss: bytes = inp["script_sig"]
+        vin_out.append({
+            "txid": inp["txid"],
+            "vout": inp["vout"],
+            "sequence": inp["sequence"],
+            "script_sig_hex": ss.hex(),
+            "script_asm": disassemble_script(ss),
+            "witness": inp["witness"] if t["segwit"] else [],
+            "script_type": "unknown",
+            "address": None,
+            "prevout": {"value_sats": 0, "script_pubkey_hex": ""},
+            "relative_timelock": relative_timelock(inp["sequence"]),
+        })
+
+    rbf = is_rbf(t["vin"])
+    lt_type, lt_val = locktime_type_value(t["locktime"])
+
+    segwit_savings = compute_segwit_savings(
+        t["segwit"],
+        t.get("witness_bytes", 0),
+        t.get("non_witness_bytes_savings", t["size_bytes"]),
+        t["size_bytes"],
+    )
+
+    warnings: List[Dict[str, Any]] = []
+    if dust:
+        warnings.append({"code": "DUST_OUTPUT"})
+    if unknown_output:
+        warnings.append({"code": "UNKNOWN_OUTPUT_SCRIPT"})
+    if rbf:
+        warnings.append({"code": "RBF_SIGNALING"})
+
+    return {
+        "ok": True,
+        "network": "mainnet",
+        "segwit": t["segwit"],
+        "txid": t["txid"],
+        "wtxid": t["wtxid"] if t["segwit"] else None,
+        "version": t["version"],
+        "locktime": t["locktime"],
+        "size_bytes": t["size_bytes"],
+        "weight": t["weight"],
+        "vbytes": t["vbytes"],
+        "total_input_sats": 0,
+        "total_output_sats": total_out,
+        "fee_sats": 0,
+        "fee_rate_sat_vb": 0.0,
+        "rbf_signaling": rbf,
+        "locktime_type": lt_type,
+        "locktime_value": lt_val,
+        "segwit_savings": segwit_savings if t["segwit"] else None,
+        "vin": vin_out,
+        "vout": vout_out,
+        "warnings": warnings,
+    }
+
+###############################################################################
+# Output writing
+###############################################################################
+
+def write_out_json(name: str, obj: Dict[str, Any]) -> None:
+    import os
+    os.makedirs("out", exist_ok=True)
+    path = f"out/{name}.json"
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
 
 ###############################################################################
 # Main analysis
@@ -349,17 +383,14 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> int:
     blk_cur = Cursor(blk)
     rev_cur = Cursor(rev)
 
-    block_index = 0
-
     # Parse blocks from blk file: [magic(4)][size(4)][payload(size)] repeating
     blocks: List[bytes] = []
     while blk_cur.remaining() >= 8:
-        magic = blk_cur.take(4)
+        _magic = blk_cur.take(4)
         sz = int.from_bytes(blk_cur.take(4), "little")
         if blk_cur.remaining() < sz:
             raise ValueError("Truncated blk.dat block payload")
-        payload = blk_cur.take(sz)
-        blocks.append(payload)
+        blocks.append(blk_cur.take(sz))
 
     # Parse undo blocks from rev file: same framing
     undos: List[bytes] = []
@@ -368,27 +399,25 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> int:
         sz = int.from_bytes(rev_cur.take(4), "little")
         if rev_cur.remaining() < sz:
             raise ValueError("Truncated rev.dat undo payload")
-        payload = rev_cur.take(sz)
-        undos.append(payload)
+        undos.append(rev_cur.take(sz))
 
     if len(undos) != len(blocks):
         raise ValueError(f"Block/undo count mismatch: blk has {len(blocks)} blocks, rev has {len(undos)} undos")
 
-    # Analyze each block and write out/<block_hash>.json
     for i in range(len(blocks)):
         block = parse_block_from_bytes(blocks[i])
-
         txs_parsed = block["txs_parsed"]
-        # Parse undo and attach prevouts
+
+        # Undo for this block
         ucur = Cursor(undos[i])
         undo_per_tx = parse_block_undo(ucur, txs_parsed)
 
-        # Verify merkle root
+        # Merkle root verify
         txids = [t["txid"] for t in txs_parsed]
         merkle = merkle_root_from_txids(txids)
         merkle_ok = (merkle == block["merkle_root_bytes"])
 
-        # Coinbase checks
+        # Coinbase checks + BIP34
         coinbase_tx = txs_parsed[0]
         if len(coinbase_tx["vin"]) != 1:
             raise ValueError("Coinbase must have exactly one input")
@@ -398,7 +427,6 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> int:
         bip34_height = decode_bip34_height(cb_in["script_sig"])
         coinbase_total_out = sum(v["value_sats"] for v in coinbase_tx["vout"])
 
-        # Build per-tx reports using existing single-tx analyzer by fabricating a fixture
         tx_reports: List[Dict[str, Any]] = []
         total_fees = 0
         total_weight = 0
@@ -411,24 +439,10 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> int:
         for t_index, t in enumerate(txs_parsed):
             total_weight += t["weight"]
 
-            # Count output script types for block summary
-            for outp in t["vout"]:
-                # classify_spk is inside analyze_tx, but easiest: reuse analysis_fixture output for script types.
-                # We'll count after building report (it already includes script_type per vout).
-                pass
-
             if t_index == 0:
-                # coinbase: no fee accounting
-                fixture = {"network": "mainnet", "raw_tx": txs_parsed[0]["raw"].hex(), "prevouts": []}
-                # But analyze_fixture requires prevouts; coinbase has no real prevouts.
-                # We'll build a coinbase report manually from parse_tx output in this block mode.
-                # Spec says "transactions": same format as single-tx analysis. Coinbase still should have totals.
-                # So we fabricate prevouts as 0-value unknown for input, but better: skip fee fields? No, schema expects them.
-                # We do: total_input=0, fee=0, and keep vin.prevout as null? But your analyzer expects prevout.
-                # So we will generate a report directly without calling analyze_fixture for coinbase:
-                tx_reports.append(build_coinbase_tx_report(t))
+                rep = build_coinbase_tx_report(t)
+                tx_reports.append(rep)
             else:
-                # Build prevouts from undo in input order
                 per_input_undo = undo_per_tx[t_index - 1]
                 prevouts = []
                 for vin_i, vin in enumerate(t["vin"]):
@@ -451,9 +465,7 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> int:
                 total_fees += rep["fee_sats"]
                 total_vbytes += rep["vbytes"]
 
-            # After report exists, update script summary
-            rep_for_count = tx_reports[-1]
-            for o in rep_for_count.get("vout", []):
+            for o in tx_reports[-1].get("vout", []):
                 st = o.get("script_type", "unknown")
                 if st in script_summary:
                     script_summary[st] += 1
@@ -462,7 +474,7 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> int:
 
         avg_fee_rate = (total_fees / total_vbytes) if total_vbytes > 0 else 0.0
 
-        out = {
+        out_obj: Dict[str, Any] = {
             "ok": True,
             "mode": "block",
             "block_header": {
@@ -490,73 +502,14 @@ def analyze_block_files(blk_path: str, rev_path: str, xor_path: str) -> int:
             },
         }
 
-        # Merkle mismatch must return structured error (and exit 1)
         if not merkle_ok:
-            out = {"ok": False, "error": {"code": "INVALID_MERKLE_ROOT", "message": "Merkle root mismatch"}}
-            write_out_json(block["block_hash"], out)
+            err_obj = {"ok": False, "error": {"code": "INVALID_MERKLE_ROOT", "message": "Merkle root mismatch"}}
+            write_out_json(block["block_hash"], err_obj)
             return 1
 
-        write_out_json(block["block_hash"], out)
+        write_out_json(block["block_hash"], out_obj)
 
     return 0
-
-def build_coinbase_tx_report(t: Dict[str, Any]) -> Dict[str, Any]:
-    # Minimal single-tx schema-compliant coinbase report.
-    total_out = sum(o["value_sats"] for o in t["vout"])
-    vout = []
-    for o in t["vout"]:
-        vout.append({
-            "n": o["n"],
-            "value_sats": o["value_sats"],
-            "script_pubkey_hex": o["script_pubkey"].hex(),
-            "script_asm": "",  # optional for block mode manual coinbase, but better if you disassemble here
-            "script_type": "unknown",
-            "address": None,
-        })
-    vin = []
-    for inp in t["vin"]:
-        vin.append({
-            "txid": inp["txid"],
-            "vout": inp["vout"],
-            "sequence": inp["sequence"],
-            "script_sig_hex": inp["script_sig"].hex(),
-            "script_asm": "",
-            "witness": inp["witness"],
-            "script_type": "unknown",
-            "address": None,
-            "prevout": {"value_sats": 0, "script_pubkey_hex": ""},
-            "relative_timelock": {"enabled": False},
-        })
-    return {
-        "ok": True,
-        "network": "mainnet",
-        "segwit": t["segwit"],
-        "txid": t["txid"],
-        "wtxid": t["wtxid"] if t["segwit"] else None,
-        "version": t["version"],
-        "locktime": t["locktime"],
-        "size_bytes": t["size_bytes"],
-        "weight": t["weight"],
-        "vbytes": t["vbytes"],
-        "total_input_sats": 0,
-        "total_output_sats": total_out,
-        "fee_sats": 0,
-        "fee_rate_sat_vb": 0.0,
-        "rbf_signaling": False,
-        "locktime_type": "none" if t["locktime"] == 0 else ("block_height" if t["locktime"] < 500_000_000 else "unix_timestamp"),
-        "locktime_value": t["locktime"],
-        "segwit_savings": None,  # coinbase may be segwit, but safe to set like tx analyzer would
-        "vin": vin,
-        "vout": vout,
-        "warnings": [],
-    }
-
-def write_out_json(name: str, obj: Dict[str, Any]) -> None:
-    import os
-    os.makedirs("out", exist_ok=True)
-    path = f"out/{name}.json"
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False)
 
 def main(argv: List[str]) -> int:
     if len(argv) != 4:
@@ -564,8 +517,7 @@ def main(argv: List[str]) -> int:
         return 1
     blk, rev, xor = argv[1], argv[2], argv[3]
     try:
-        rc = analyze_block_files(blk, rev, xor)
-        return rc
+        return analyze_block_files(blk, rev, xor)
     except Exception as e:
         print(json.dumps(error("BLOCK_PARSE_ERROR", str(e))))
         return 1
