@@ -33,6 +33,9 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
     vin = _parse_inputs(cur)
     vout = _parse_outputs(cur)
 
+    if segwit:
+        _parse_witness(cur, vin)
+
     locktime = cur.u32le()
     if cur.remaining() != 0:
         raise ValueError("Trailing bytes after transaction")
@@ -45,6 +48,8 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
     stripped_size = len(stripped)
 
     if segwit:
+        # Derive witness_bytes from serialization sizes so the 2-byte
+        # marker/flag (0x00 0x01) are automatically included.
         witness_bytes = total_bytes - stripped_size
         weight = stripped_size * 4 + witness_bytes
         vbytes = (weight + 3) // 4
@@ -114,19 +119,15 @@ def _parse_outputs(cur: Cursor) -> List[Dict[str, Any]]:
     return outputs
 
 
-def _parse_witness(cur: Cursor, vin: List[Dict[str, Any]]) -> int:
-    """Populate witness fields on each input; return total witness byte count."""
-    total = 0
+def _parse_witness(cur: Cursor, vin: List[Dict[str, Any]]) -> None:
+    """Populate witness fields on each input in-place."""
     for inp in vin:
-        item_count, sz = read_varint(cur)
-        total += sz
+        item_count, _ = read_varint(cur)
         items = []
         for _ in range(item_count):
-            ln, ln_sz = read_varint(cur)
-            total += ln_sz + ln
+            ln, _ = read_varint(cur)
             items.append(cur.take(ln).hex())
         inp["witness"] = items
-    return total
 
 
 def _build_stripped_tx(
