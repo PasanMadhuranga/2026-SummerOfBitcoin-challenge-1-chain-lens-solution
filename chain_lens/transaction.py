@@ -33,8 +33,6 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
     vin = _parse_inputs(cur)
     vout = _parse_outputs(cur)
 
-    witness_bytes = _parse_witness(cur, vin) if segwit else 0
-
     locktime = cur.u32le()
     if cur.remaining() != 0:
         raise ValueError("Trailing bytes after transaction")
@@ -47,6 +45,7 @@ def parse_tx(raw: bytes) -> Dict[str, Any]:
     stripped_size = len(stripped)
 
     if segwit:
+        witness_bytes = total_bytes - stripped_size
         weight = stripped_size * 4 + witness_bytes
         vbytes = (weight + 3) // 4
         non_witness_base = stripped_size
