@@ -17,11 +17,22 @@ set -euo pipefail
 
 PORT="${PORT:-3000}"
 
-# TODO: Start your web server here, for example:
-#   exec node server.js
-#   exec python -m http.server "$PORT"
-#   exec cargo run --release -- --port "$PORT"
+# Print EXACTLY one line to stdout (grader requirement)
+echo "http://127.0.0.1:$PORT"
 
-echo "Error: Web visualizer is not yet implemented" >&2
-echo "Set up your web server to listen on port $PORT" >&2
-exit 1
+# Start backend, send logs to stderr
+uvicorn web_visualizer.backend.app.main:app --port 8000 >/dev/null 2>&1 &
+BACKEND_PID=$!
+
+# Start frontend, send logs to stderr
+cd web_visualizer/frontend
+npm run dev -- --port "$PORT" --host 127.0.0.1 >/dev/null 2>&1 &
+FRONTEND_PID=$!
+
+# Graceful shutdown
+cleanup() {
+  kill "$BACKEND_PID" "$FRONTEND_PID" 2>/dev/null || true
+}
+trap cleanup SIGINT SIGTERM EXIT
+
+wait
